@@ -1,0 +1,112 @@
+name: Android release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build tools
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Check out project from archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/notally"
+          unzip -q out.zip -d "$RUNNER_TEMP/notally"
+          chmod +x "$RUNNER_TEMP/notally/Notally-master/gradlew"
+
+      - name: Build ABI-specific and universal APKs
+        working-directory: ${{ runner.temp }}/notally/Notally-master
+        run: ./gradlew --no-daemon clean assembleRelease
+
+      - name: Sign release APKs
+        env:
+          ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
+          ANDROID_SIGNING_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEYSTORE_PASSWORD }}
+          ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
+          ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
+        working-directory: ${{ runner.temp }}/notally/Notally-master
+        run: |
+          test -n "$ANDROID_SIGNING_KEYSTORE_BASE64" || { echo "Missing ANDROID_SIGNING_KEYSTORE_BASE64 repository secret"; exit 1; }
+          test -n "$ANDROID_SIGNING_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_SIGNING_KEYSTORE_PASSWORD repository secret"; exit 1; }
+          test -n "$ANDROID_SIGNING_KEY_ALIAS" || { echo "Missing ANDROID_SIGNING_KEY_ALIAS repository secret"; exit 1; }
+          test -n "$ANDROID_SIGNING_KEY_PASSWORD" || { echo "Missing ANDROID_SIGNING_KEY_PASSWORD repository secret"; exit 1; }
+
+          keystore="$RUNNER_TEMP/notally-release.jks"
+          printf '%s' "$ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/release/*-unsigned.apk)
+          test "${#apks[@]}" -gt 0 || { echo "No release APKs were produced"; exit 1; }
+
+          for apk in "${apks[@]}"; do
+            filename="$(basename "$apk")"
+            case "$filename" in
+              *-universal-*) abi=universal ;;
+              *-arm64-v8a-*) abi=arm64-v8a ;;
+              *-armeabi-v7a-*) abi=armeabi-v7a ;;
+              *-x86_64-*) abi=x86_64 ;;
+              *-x86-*) abi=x86 ;;
+              *) echo "Unexpected APK output: $filename"; exit 1 ;;
+            esac
+
+            aligned="$RUNNER_TEMP/${abi}-aligned.apk"
+            signed="$GITHUB_WORKSPACE/release-assets/Notally-${RELEASE_TAG}-${abi}.apk"
+            "$build_tools/zipalign" -f -p 4 "$apk" "$aligned"
+            "$build_tools/apksigner" sign \
+              --ks "$keystore" \
+              --ks-key-alias "$ANDROID_SIGNING_KEY_ALIAS" \
+              --ks-pass env:ANDROID_SIGNING_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_SIGNING_KEY_PASSWORD \
+              --out "$signed" "$aligned"
+            "$build_tools/apksigner" verify "$signed"
+            rm -f "$aligned"
+          done
+
+      - name: Publish APK download assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Notally ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ## Android downloads
+
+            Choose the APK for your phone's processor architecture. The universal APK works across all supported Android architectures. These builds support Android 5.0 (API 21) and newer.
+
+            - `arm64-v8a`: most modern Android phones
+            - `armeabi-v7a`: older 32-bit ARM phones
+            - `x86_64` / `x86`: Intel-based Android devices and emulators
+            - `universal`: compatible with all listed architectures
+          files: release-assets/*.apk
+          fail_on_unmatched_files: true
