@@ -43,11 +43,7 @@ jobs:
           unzip -q out.zip -d "$RUNNER_TEMP/notally"
           chmod +x "$RUNNER_TEMP/notally/Notally-master/gradlew"
 
-      - name: Build ABI-specific and universal APKs
-        working-directory: ${{ runner.temp }}/notally/Notally-master
-        run: ./gradlew --no-daemon clean assembleRelease
-
-      - name: Sign release APKs
+      - name: Build and prepare APK downloads
         env:
           ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
           ANDROID_SIGNING_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEYSTORE_PASSWORD }}
@@ -55,43 +51,68 @@ jobs:
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
         working-directory: ${{ runner.temp }}/notally/Notally-master
         run: |
-          test -n "$ANDROID_SIGNING_KEYSTORE_BASE64" || { echo "Missing ANDROID_SIGNING_KEYSTORE_BASE64 repository secret"; exit 1; }
-          test -n "$ANDROID_SIGNING_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_SIGNING_KEYSTORE_PASSWORD repository secret"; exit 1; }
-          test -n "$ANDROID_SIGNING_KEY_ALIAS" || { echo "Missing ANDROID_SIGNING_KEY_ALIAS repository secret"; exit 1; }
-          test -n "$ANDROID_SIGNING_KEY_PASSWORD" || { echo "Missing ANDROID_SIGNING_KEY_PASSWORD repository secret"; exit 1; }
-
-          keystore="$RUNNER_TEMP/notally-release.jks"
-          printf '%s' "$ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           mkdir -p "$GITHUB_WORKSPACE/release-assets"
-          build_tools="$ANDROID_HOME/build-tools/36.0.0"
 
-          shopt -s nullglob
-          apks=(app/build/outputs/apk/release/*-unsigned.apk)
-          test "${#apks[@]}" -gt 0 || { echo "No release APKs were produced"; exit 1; }
+          if [[ -n "$ANDROID_SIGNING_KEYSTORE_BASE64" && \
+                -n "$ANDROID_SIGNING_KEYSTORE_PASSWORD" && \
+                -n "$ANDROID_SIGNING_KEY_ALIAS" && \
+                -n "$ANDROID_SIGNING_KEY_PASSWORD" ]]; then
+            ./gradlew --no-daemon clean assembleRelease
+            keystore="$RUNNER_TEMP/notally-release.jks"
+            printf '%s' "$ANDROID_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+            build_tools="$ANDROID_HOME/build-tools/36.0.0"
+            shopt -s nullglob
+            apks=(app/build/outputs/apk/release/*-unsigned.apk)
+            test "${#apks[@]}" -gt 0 || { echo "No release APKs were produced"; exit 1; }
 
-          for apk in "${apks[@]}"; do
-            filename="$(basename "$apk")"
-            case "$filename" in
-              *-universal-*) abi=universal ;;
-              *-arm64-v8a-*) abi=arm64-v8a ;;
-              *-armeabi-v7a-*) abi=armeabi-v7a ;;
-              *-x86_64-*) abi=x86_64 ;;
-              *-x86-*) abi=x86 ;;
-              *) echo "Unexpected APK output: $filename"; exit 1 ;;
-            esac
+            for apk in "${apks[@]}"; do
+              filename="$(basename "$apk")"
+              case "$filename" in
+                *-universal-*) abi=universal ;;
+                *-arm64-v8a-*) abi=arm64-v8a ;;
+                *-armeabi-v7a-*) abi=armeabi-v7a ;;
+                *-x86_64-*) abi=x86_64 ;;
+                *-x86-*) abi=x86 ;;
+                *) echo "Unexpected APK output: $filename"; exit 1 ;;
+              esac
 
-            aligned="$RUNNER_TEMP/${abi}-aligned.apk"
-            signed="$GITHUB_WORKSPACE/release-assets/Notally-${RELEASE_TAG}-${abi}.apk"
-            "$build_tools/zipalign" -f -p 4 "$apk" "$aligned"
-            "$build_tools/apksigner" sign \
-              --ks "$keystore" \
-              --ks-key-alias "$ANDROID_SIGNING_KEY_ALIAS" \
-              --ks-pass env:ANDROID_SIGNING_KEYSTORE_PASSWORD \
-              --key-pass env:ANDROID_SIGNING_KEY_PASSWORD \
-              --out "$signed" "$aligned"
-            "$build_tools/apksigner" verify "$signed"
-            rm -f "$aligned"
-          done
+              aligned="$RUNNER_TEMP/${abi}-aligned.apk"
+              signed="$GITHUB_WORKSPACE/release-assets/Notally-${RELEASE_TAG}-${abi}.apk"
+              "$build_tools/zipalign" -f -p 4 "$apk" "$aligned"
+              "$build_tools/apksigner" sign \
+                --ks "$keystore" \
+                --ks-key-alias "$ANDROID_SIGNING_KEY_ALIAS" \
+                --ks-pass env:ANDROID_SIGNING_KEYSTORE_PASSWORD \
+                --key-pass env:ANDROID_SIGNING_KEY_PASSWORD \
+                --out "$signed" "$aligned"
+              "$build_tools/apksigner" verify "$signed"
+              rm -f "$aligned"
+            done
+
+            echo "build_kind=release" >> "$GITHUB_OUTPUT"
+          else
+            ./gradlew --no-daemon clean assembleDebug
+            shopt -s nullglob
+            apks=(app/build/outputs/apk/debug/*.apk)
+            test "${#apks[@]}" -gt 0 || { echo "No debug APKs were produced"; exit 1; }
+
+            for apk in "${apks[@]}"; do
+              filename="$(basename "$apk")"
+              case "$filename" in
+                *-universal-debug.apk) abi=universal ;;
+                *-arm64-v8a-debug.apk) abi=arm64-v8a ;;
+                *-armeabi-v7a-debug.apk) abi=armeabi-v7a ;;
+                *-x86_64-debug.apk) abi=x86_64 ;;
+                *-x86-debug.apk) abi=x86 ;;
+                *) echo "Unexpected APK output: $filename"; exit 1 ;;
+              esac
+
+              cp "$apk" "$GITHUB_WORKSPACE/release-assets/Notally-${RELEASE_TAG}-${abi}-debug.apk"
+            done
+
+            echo "build_kind=debug" >> "$GITHUB_OUTPUT"
+          fi
+        id: build
 
       - name: Publish APK download assets
         uses: softprops/action-gh-release@v2
@@ -101,6 +122,8 @@ jobs:
           generate_release_notes: true
           body: |
             ## Android downloads
+
+            ${{ steps.build.outputs.build_kind == 'debug' && '> These are debug-signed APKs (application ID `com.omgodse.notally.debug`) because release signing credentials are not configured. They can be installed directly but will not replace the Play Store app.' || 'These are release-signed APKs.' }}
 
             Choose the APK for your phone's processor architecture. The universal APK works across all supported Android architectures. These builds support Android 5.0 (API 21) and newer.
 
